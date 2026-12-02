@@ -49,13 +49,24 @@ O **ESC-50** (*Environmental Sound Classification*) é utilizado como base inici
 * **Resolução:** **16 bits** PCM.
 
 ### Janela e Extração de Características (*Edge Impulse*)
-* **Tamanho da janela (*Window size*):** **1.000 ms** a **1.500 ms** (1,0 s a 1,5 s).
-* **Passo de deslizamento (*Window increase / stride*):** **200 ms** a **500 ms** para garantir sobreposição e captura de transientes curtos.
-* **Bloco DSP:** **Audio (MFE)** para extração de energia espectral em bandas Mel.
-* **Exportação:** biblioteca C++ / Arduino com quantização **Int8** e otimização de memória (ex.: EON Compiler).
+* **Tamanho da janela (*Window size*):** **1.000 ms** (1,0 s) — equilíbrio entre captura de eventos curtos e uso de RAM no Nano 33 BLE (256 KB).
+* **Passo de deslizamento (*Window increase / stride*):**
+  * **Treinamento:** **1.000 ms** (1 arquivo recortado = 1 janela ativa).
+  * **Inferência contínua na placa:** **250 ms** a **500 ms** (3 a 4 fatias por janela).
+* **Bloco DSP:** **Audio (MFE)** para extração de energia espectral em bandas Mel, com parâmetros recomendados:
+  * *Frame length / stride:* `0,02 s` / `0,02 s`
+  * *Filter number:* `32` | *FFT length:* `256` ou `512`
+  * *Low frequency:* `80–100 Hz` *(preserva impactos graves de `knock_impact`)*
+  * *High frequency:* `8.000 Hz` *(preserva altas frequências de `glass_breaking`)*
+  * *Noise floor:* `-52 dB` (ajustável até `-60 dB`)
+* **Exportação:** biblioteca C++ / Arduino com quantização **Int8** e otimização de memória (**EON Compiler**).
 
 ### Pós-Processamento no Microcontrolador
+* **Gate de energia (RMS/pico mínimo):** descartar janelas de silêncio ou ruído muito baixo antes de disparar alertas (evita falsos positivos do `softmax` em um modelo de apenas 3 classes).
+* **Rejeição de sons fora do domínio:** utilizar o bloco de **Anomaly Detection** do Edge Impulse ou complementar com amostras de ruído de fundo gravadas manualmente na placa em etapa posterior.
 * **Limiar de confiança mínimo:** **0,80** (ajustável após testes em campo).
-* **Confirmação temporal e debounce:** exigir múltiplas janelas consecutivas para sons contínuos (como `siren_alarm`) e aplicar controle de repetição/debounce para eventos impulsivos (como `glass_breaking` e `knock_impact`) antes de acionar alertas.
+* **Confirmação temporal e debounce:**
+  * `siren_alarm` (som contínuo): exigir **2 a 3 janelas consecutivas** acima do limiar.
+  * `glass_breaking` e `knock_impact` (eventos impulsivos): **1 janela** acima do limiar com **debounce de 2 a 3 segundos** para evitar alertas duplicados.
 
 ---
