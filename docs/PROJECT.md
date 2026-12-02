@@ -9,7 +9,7 @@
 
 ## 1. Objetivo do Projeto
 
-Desenvolver um sistema embarcado de **Edge AI (TinyML)** capaz de capturar e classificar áudio em tempo real na borda para identificar **eventos sonoros de perigo residencial** (`glass_breaking`, `siren_alarm`, `knock_impact`), diferenciando-os de ruídos domésticos cotidianos (`ambient_noise`, `unknown_other`) com baixa latência e baixo consumo de memória.
+Desenvolver um sistema embarcado de **Edge AI (TinyML)** capaz de capturar e classificar áudio em tempo real na borda para identificar **eventos sonoros de perigo residencial** (`glass_breaking`, `siren_alarm`, `knock_impact`) com baixa latência e baixo consumo de memória.
 
 ---
 
@@ -36,12 +36,8 @@ O **ESC-50** (*Environmental Sound Classification*) é utilizado como base inici
 
 ### Classes Críticas
 * `glass_breaking`: vidros quebrando ou estilhaçando.
-* `siren_alarm`: sirenes de emergência/rua, alarmes de fumaça ou sinais sonoros contínuos de alerta.
+* `siren_alarm`: apenas sirenes de emergência/rua (excluindo alarmes de relógio ou outros sinais similares).
 * `knock_impact`: batidas fortes em portas, janelas, paredes ou superfícies rígidas.
-
-### Classes de Fundo / Distração
-* `ambient_noise`: silêncio relativo e ruído constante de fundo do ambiente doméstico.
-* `unknown_other`: vozes, TV, música, passos, talheres, animais e outros sons cotidianos não críticos.
 
 ---
 
@@ -63,28 +59,3 @@ O **ESC-50** (*Environmental Sound Classification*) é utilizado como base inici
 * **Confirmação temporal e debounce:** exigir múltiplas janelas consecutivas para sons contínuos (como `siren_alarm`) e aplicar controle de repetição/debounce para eventos impulsivos (como `glass_breaking` e `knock_impact`) antes de acionar alertas.
 
 ---
-
-## 5. Estrutura Inicial do Repositório
-
-```text
-ECHO-GUARD/
-├
-├── README.md
-├── .gitignore
-├── platformio.ini
-├── src/
-│   ├── main.cpp
-│   ├── audio_capture.h
-│   └── alert_handler.h
-├── include/
-│   └── project_config.h
-├── lib/
-│   └── <nome_lib_edge_impulse>/
-├── scripts/
-│   ├── prepare_wavs.py
-│   └── serial_logger.py
-├── data/
-│   ├── raw/
-│   └── processed/
-└── docs/
-    └── PROJECT.md
