@@ -12,18 +12,21 @@
 #endif
 
 // -----------------------------------------------------------------------------
-// Parâmetros de Captura e Pós-Processamento (docs/PROJECT.md)
+// Parâmetros de Captura, Calibração e Pós-Processamento (docs/PROJECT.md)
 // -----------------------------------------------------------------------------
-static constexpr int PDM_GAIN = 127;                         // 0..127 (127 = padrão oficial Edge Impulse no Nano 33 BLE)
-static constexpr float MIN_WINDOW_RMS = 0.008f;              // Gate de energia (0.0..1.0) para ignorar silêncio
-static constexpr float TARGET_PEAK = 0.708f;                 // -3 dBFS (mesma escala usada no treinamento)
-static constexpr float MAX_NORM_GAIN = 3.5f;                 // Limite de ganho suave (evita amplificar ruído/fala baixa)
+static constexpr int PDM_GAIN = 90;                          // 0..127 (reduzido para evitar saturar ambientes ruidosos)
+static constexpr uint8_t CALIBRATION_WINDOWS = 3;            // 3 janelas de 1,0 s no boot para medir o ruído da sala
+static constexpr float MIN_WINDOW_RMS_FLOOR = 0.008f;        // Piso mínimo do gate para ambientes muito silenciosos
+static constexpr float MAX_DYNAMIC_RMS_GATE = 0.050f;        // Teto de segurança para o gate nunca bloquear eventos reais
+static constexpr float AMBIENT_GATE_MULTIPLIER = 1.35f;      // Gate dinâmico = clamp(min_rms * 1.35, piso, teto)
+static constexpr float TARGET_PEAK = 0.708f;                 // -3 dBFS (escala usada no treinamento)
+static constexpr float MAX_NORM_GAIN = 1.0f;                 // 1.0x = sem amplificação artificial (mantém apenas remoção de DC offset)
 static constexpr float CONFIDENCE_THRESHOLD = 0.80f;         // Limiar para glass_breaking e knock_impact
 static constexpr float SIREN_STREAK_THRESHOLD = 0.60f;       // Limiar p/ sirene em 2 janelas consecutivas
 static constexpr float SIREN_INSTANT_THRESHOLD = 0.85f;      // Limiar p/ sirene imediata em 1 janela
 static constexpr uint8_t SIREN_CONSECUTIVE_WINDOWS = 2;      // Janelas consecutivas p/ confirmar sirene
 static constexpr unsigned long DEBOUNCE_IMPULSIVE_MS = 2500; // Debounce p/ glass_breaking e knock_impact
-static constexpr unsigned long DEBOUNCE_SIREN_MS = 3000;     // Debounce p/ siren_alarm
+static constexpr unsigned long DEBOUNCE_SIREN_MS = 5000;     // Debounce p/ siren_alarm
 static constexpr unsigned long ALERT_LED_HOLD_MS = 2000;     // Tempo que o LED de alerta fica aceso
 static constexpr bool DEBUG_NN = false;
 
@@ -40,7 +43,9 @@ typedef struct {
 static inference_t inference;
 static signed short sampleBuffer[2048];
 
-// Estado do pós-processamento
+// Estado da calibração e pós-processamento
+static float ambient_rms = MIN_WINDOW_RMS_FLOOR;
+static float dynamic_rms_gate = MIN_WINDOW_RMS_FLOOR;
 static uint8_t siren_streak = 0;
 static unsigned long last_glass_alert_ms = 0;
 static unsigned long last_knock_alert_ms = 0;
@@ -54,8 +59,9 @@ static void pdm_data_ready_inference_callback(void);
 static bool microphone_inference_start(uint32_t n_samples);
 static bool microphone_inference_record(void);
 static int microphone_audio_signal_get_data(size_t offset, size_t length, float *out_ptr);
-static float compute_window_rms(void);
-static float preprocess_window(float window_rms);
+static float remove_dc_and_compute_rms(int32_t &out_peak_int);
+static float normalize_window_if_active(float window_rms, int32_t peak_int);
+static void calibrate_ambient_noise(void);
 static void set_rgb_led(bool r, bool g, bool b);
 static void trigger_alert(const char *label, float confidence, float rms);
 static void handle_predictions(const ei_impulse_result_t &result, float window_rms, float applied_gain);
@@ -97,8 +103,8 @@ void setup()
         ei_printf("%s%s", ei_classifier_inferencing_categories[i],
                   (i + 1 < EI_CLASSIFIER_LABEL_COUNT) ? ", " : "\n");
     }
-    ei_printf("PDM Gain: %d | Gate RMS: %.4f | Limiar: %.2f\n\n",
-              PDM_GAIN, MIN_WINDOW_RMS, CONFIDENCE_THRESHOLD);
+    ei_printf("PDM Gain: %d | Max Norm Gain: %.1fx | Limiar: %.2f\n\n",
+              PDM_GAIN, MAX_NORM_GAIN, CONFIDENCE_THRESHOLD);
 
     if (!microphone_inference_start(EI_CLASSIFIER_RAW_SAMPLE_COUNT)) {
         ei_printf("ERR: Falha ao alocar buffer de audio (%d amostras)\n", EI_CLASSIFIER_RAW_SAMPLE_COUNT);
@@ -107,6 +113,9 @@ void setup()
             delay(1000);
         }
     }
+
+    // Calibração automática do piso de ruído do ambiente atual
+    calibrate_ambient_noise();
 
     // Verde breve indicando sistema pronto
     set_rgb_led(false, true, false);
@@ -130,8 +139,9 @@ void loop()
         return;
     }
 
-    float window_rms = compute_window_rms();
-    float applied_gain = preprocess_window(window_rms);
+    int32_t peak_int = 0;
+    float window_rms = remove_dc_and_compute_rms(peak_int);
+    float applied_gain = normalize_window_if_active(window_rms, peak_int);
 
     signal_t signal;
     signal.total_length = EI_CLASSIFIER_RAW_SAMPLE_COUNT;
@@ -148,12 +158,50 @@ void loop()
 }
 
 // -----------------------------------------------------------------------------
-// Pós-processamento: Gate de energia + Limiar + Confirmação + Debounce
+// Calibração automática do piso de ruído ambiente no boot
+// -----------------------------------------------------------------------------
+static void calibrate_ambient_noise(void)
+{
+    ei_printf("Aquecendo microfone PDM (descartando transiente inicial)...\n");
+    set_rgb_led(false, true, true);
+    // Descarta 1 janela completa (1,0 s) para eliminar o estalo/transiente de inicialização do PDM
+    microphone_inference_record();
+
+    ei_printf("Calibrando ruido ambiente (%d s)... mantenha o ambiente normal.\n", CALIBRATION_WINDOWS);
+    float min_rms = 1.0f;
+    for (uint8_t i = 0; i < CALIBRATION_WINDOWS; i++) {
+        set_rgb_led(false, true, true);
+        microphone_inference_record();
+        int32_t peak_int = 0;
+        float rms = remove_dc_and_compute_rms(peak_int);
+        if (rms < min_rms) {
+            min_rms = rms;
+        }
+        ei_printf("  [Calibracao %d/%d] RMS: %.4f\n", i + 1, CALIBRATION_WINDOWS, rms);
+        set_rgb_led(false, false, false);
+    }
+
+    // Usa o menor RMS medido (ignora falas/batidas acidentais durante a calibração)
+    ambient_rms = min_rms;
+    dynamic_rms_gate = ambient_rms * AMBIENT_GATE_MULTIPLIER;
+    if (dynamic_rms_gate < MIN_WINDOW_RMS_FLOOR) {
+        dynamic_rms_gate = MIN_WINDOW_RMS_FLOOR;
+    }
+    if (dynamic_rms_gate > MAX_DYNAMIC_RMS_GATE) {
+        dynamic_rms_gate = MAX_DYNAMIC_RMS_GATE;
+    }
+
+    ei_printf("Calibracao concluida! Ambient RMS: %.4f | Gate dinamico: %.4f\n\n",
+              ambient_rms, dynamic_rms_gate);
+}
+
+// -----------------------------------------------------------------------------
+// Pós-processamento: Gate dinâmico + Limiar + Confirmação + Debounce
 // -----------------------------------------------------------------------------
 static void trigger_alert(const char *label, float confidence, float rms)
 {
-    ei_printf("\n>>> [ALERTA] %s detectado! (confianca: %.1f%% | rms: %.4f) <<<\n\n",
-              label, confidence * 100.0f, rms);
+    ei_printf("\n>>> [ALERTA] %s detectado! (confianca: %.1f%% | rms: %.4f | gate: %.4f) <<<\n\n",
+              label, confidence * 100.0f, rms, dynamic_rms_gate);
 
     if (strcmp(label, "glass_breaking") == 0) {
         set_rgb_led(true, false, false);  // Vermelho
@@ -168,8 +216,8 @@ static void trigger_alert(const char *label, float confidence, float rms)
 
 static void handle_predictions(const ei_impulse_result_t &result, float window_rms, float applied_gain)
 {
-    ei_printf("[DSP:%dms NN:%dms RMS:%.4f G:%.1fx]",
-              result.timing.dsp, result.timing.classification, window_rms, applied_gain);
+    ei_printf("[DSP:%dms NN:%dms RMS:%.4f/%.4f G:%.1fx]",
+              result.timing.dsp, result.timing.classification, window_rms, dynamic_rms_gate, applied_gain);
 
     const char *best_label = "background_noise";
     float best_score = 0.0f;
@@ -189,8 +237,8 @@ static void handle_predictions(const ei_impulse_result_t &result, float window_r
     }
     ei_printf("\n");
 
-    // 1) Gate de energia: ignora janelas de silêncio
-    if (window_rms < MIN_WINDOW_RMS) {
+    // 1) Gate dinâmico de energia: ignora ruído ambiente normal da sala atual
+    if (window_rms < dynamic_rms_gate) {
         siren_streak = 0;
         return;
     }
@@ -231,14 +279,15 @@ static void handle_predictions(const ei_impulse_result_t &result, float window_r
 }
 
 // -----------------------------------------------------------------------------
-// Pré-processamento da janela: remoção de DC offset + ganho suave condicional
+// Remoção de DC offset + cálculo exato de RMS e pico da janela
 // -----------------------------------------------------------------------------
-static float preprocess_window(float window_rms)
+static float remove_dc_and_compute_rms(int32_t &out_peak_int)
 {
     int16_t *buf = inference.buffer;
     const uint32_t n = inference.n_samples;
+    out_peak_int = 0;
     if (n == 0) {
-        return 1.0f;
+        return 0.0f;
     }
 
     int64_t sum = 0;
@@ -247,20 +296,32 @@ static float preprocess_window(float window_rms)
     }
     int32_t mean = static_cast<int32_t>(sum / static_cast<int64_t>(n));
 
+    double sum_sq = 0.0;
     int32_t peak_int = 0;
     for (uint32_t i = 0; i < n; i++) {
         int32_t v = static_cast<int32_t>(buf[i]) - mean;
         if (v < -32768) v = -32768;
         if (v > 32767) v = 32767;
         buf[i] = static_cast<int16_t>(v);
+
         int32_t av = (v < 0) ? -v : v;
         if (av > peak_int) {
             peak_int = av;
         }
+        float vf = static_cast<float>(v) / 32768.0f;
+        sum_sq += static_cast<double>(vf * vf);
     }
 
-    // No silêncio, não aplica ganho (preserva o piso natural de background_noise)
-    if (window_rms < MIN_WINDOW_RMS || peak_int <= 0) {
+    out_peak_int = peak_int;
+    return sqrtf(static_cast<float>(sum_sq / static_cast<double>(n)));
+}
+
+// -----------------------------------------------------------------------------
+// Normalização suave condicional (somente acima do gate dinâmico)
+// -----------------------------------------------------------------------------
+static float normalize_window_if_active(float window_rms, int32_t peak_int)
+{
+    if (window_rms < dynamic_rms_gate || peak_int <= 0) {
         return 1.0f;
     }
 
@@ -273,6 +334,8 @@ static float preprocess_window(float window_rms)
         gain = MAX_NORM_GAIN;
     }
 
+    int16_t *buf = inference.buffer;
+    const uint32_t n = inference.n_samples;
     for (uint32_t i = 0; i < n; i++) {
         float scaled = static_cast<float>(buf[i]) * gain;
         if (scaled > 32767.0f) scaled = 32767.0f;
@@ -281,25 +344,6 @@ static float preprocess_window(float window_rms)
     }
 
     return gain;
-}
-
-// -----------------------------------------------------------------------------
-// Cálculo de RMS da janela capturada (normalizado 0.0..1.0)
-// -----------------------------------------------------------------------------
-static float compute_window_rms(void)
-{
-    const int16_t *buf = inference.buffer;
-    const uint32_t n = inference.n_samples;
-    if (n == 0) {
-        return 0.0f;
-    }
-
-    double sum_sq = 0.0;
-    for (uint32_t i = 0; i < n; i++) {
-        float v = static_cast<float>(buf[i]) / 32768.0f;
-        sum_sq += static_cast<double>(v * v);
-    }
-    return sqrtf(static_cast<float>(sum_sq / static_cast<double>(n)));
 }
 
 // -----------------------------------------------------------------------------
@@ -332,7 +376,7 @@ static bool microphone_inference_start(uint32_t n_samples)
 
     inference.buf_count = 0;
     inference.n_samples = n_samples;
-    inference.buf_ready = 1; // Só começa a preencher quando microphone_inference_record() liberar
+    inference.buf_ready = 1;
 
     PDM.onReceive(&pdm_data_ready_inference_callback);
     PDM.setBufferSize(4096);
