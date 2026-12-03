@@ -6,4 +6,6 @@
 .vscode/settings.json
 dataset
 data/processed
-data/processed
+data/processed_2
+data/processed_2_formatted
+data/final_processed
