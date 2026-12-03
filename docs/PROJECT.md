@@ -63,18 +63,19 @@ O **ESC-50** (*Environmental Sound Classification*) é utilizado como base inici
 
 ### Arquitetura e Hiperparâmetros da Rede Neural (*Edge Impulse*)
 * **Tipo de modelo:** **CNN 2D** sobre o espectrograma **MFE** (tempo × frequência), otimizada para os 256 KB de RAM do Nano 33 BLE.
-* **Configurações de treinamento:**
-  * **Number of training cycles (Épocas):** `80` *(ajustável entre `60` e `100`)*.
-  * **Learning rate:** `0.005` *(reduzir para `0.001` se a curva de validação oscilar)*.
+* **Configurações de treinamento (finais):**
+  * **Number of training cycles (Épocas):** `80`.
+  * **Learning rate:** `0.001`.
   * **Validation set size:** `20%`.
-  * **Auto-balance dataset:** **Ativado (`ON`)** *(compensa pequenas diferenças de duração entre as 3 classes críticas e `background_noise`)*.
-  * **Data augmentation:** **Ativado (`ON`)** — *Add noise:* `Low` (ou `Medium`); *Mask time bands:* `Low`; *Mask frequency bands:* `Low`; *Warp time axis:* `Off`.
-* **Arquitetura (camadas):**
-  1. `Input` → `Reshape` 2D automático (espectrograma MFE).
-  2. `Conv2D` (`8` filtros, kernel `3x3`, `1` camada) + `MaxPool2D` (`2x2`) + `Dropout` (`0.25`).
-  3. `Conv2D` (`16` filtros, kernel `3x3`, `1` camada) + `MaxPool2D` (`2x2`) + `Dropout` (`0.25`).
-  4. `Flatten` → `Dropout` (`0.25`) → `Output` (`Softmax`).
+  * **Auto-balance dataset:** **Ativado (`ON`)**.
+  * **Data augmentation:** **Ativado (`ON`)** — *Add noise:* `None`; *Mask time bands:* `Low`; *Mask frequency bands:* `Low`; *Warp time axis:* `Off`.
+* **Arquitetura final (camadas):**
+  1. `Input` (`1.600` features) → `Reshape` 2D (`32` colunas — espectrograma MFE).
+  2. `Conv2D` (`16` filtros, kernel `3x3`, `1` camada) + `MaxPool2D` + `Dropout` (`0.25`).
+  3. `Conv2D` (`32` filtros, kernel `3x3`, `1` camada) + `MaxPool2D` + `Dropout` (`0.25`).
+  4. `Flatten` → `Dense` (`16` neurônios) → `Dropout` (`0.25`) → `Output` (`Softmax`).
 * **Perfil de saída:** **Quantized (Int8)** com **EON Compiler**.
+* **Resultados de referência:** Validação (`Int8`) **87,7%** (`ROC-AUC 0,970`, `loss 0,393`) | Teste (`116` amostras) **85,3%** (`ROC-AUC 0,965`, `loss 0,446`).
 
 ### Pós-Processamento no Microcontrolador
 * **Gate de energia (RMS/pico mínimo):** descartar janelas de silêncio ou ruído muito baixo antes de disparar alertas (evita falsos positivos do `softmax` em um modelo de apenas 3 classes).
